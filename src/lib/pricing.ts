@@ -15,12 +15,13 @@ export function lastSinglePenDispatch(
   const singlePenIds = new Set(
     products.filter((p) => p.singlePen).map((p) => p.id),
   );
-  const match = orders.find(
-    (o) =>
-      o.dispatchedAt !== null &&
-      o.lines.some((l) => singlePenIds.has(l.productId)),
-  );
-  return match?.dispatchedAt ?? null;
+  let latest: Date | null = null;
+  for (const o of orders) {
+    if (o.dispatchedAt === null) continue;
+    if (!o.lines.some((l) => singlePenIds.has(l.productId))) continue;
+    if (!latest || o.dispatchedAt > latest) latest = o.dispatchedAt;
+  }
+  return latest;
 }
 
 /**
@@ -33,10 +34,7 @@ export function isPriceLockActive(
   now: Date,
 ): boolean {
   if (!lastDispatch) return false;
-  const daysSince = Math.floor(
-    (now.getTime() - lastDispatch.getTime()) / DAY_MS,
-  );
-  return daysSince <= PRICE_LOCK_DAYS;
+  return now.getTime() - lastDispatch.getTime() < PRICE_LOCK_DAYS * DAY_MS;
 }
 
 /** The price a customer pays for one unit of `product` right now. */
@@ -46,6 +44,46 @@ export function unitPriceFor(product: Product, lockActive: boolean): Money {
   }
   return product.standardPrice;
 }
+
+/**
+ * Prices the requested lines. The lock covers only the customer's NEXT single
+ * pen, so at most one unit across the whole order gets the lock price; any
+ * further pens are charged the standard price (on a separate line).
+ */
+export function priceLines(
+  requested: { productId: number; quantity: number }[],
+  products: Product[],
+  lockActive: boolean,
+): OrderLine[] {
+  let lockAvailable = lockActive;
+  const lines: OrderLine[] = [];
+  for (const r of requested) {
+    const product = products.find((p) => p.id === r.productId);
+    if (!product) throw new Error(`Unknown product ${r.productId}`);
+    const lockedPrice = unitPriceFor(product, lockAvailable);
+    if (lockedPrice !== product.standardPrice) {
+      lockAvailable = false;
+      lines.push({ productId: product.id, quantity: 1, unitPrice: lockedPrice });
+      if (r.quantity > 1) {
+        lines.push({
+          productId: product.id,
+          quantity: r.quantity - 1,
+          unitPrice: product.standardPrice,
+        });
+      }
+      continue;
+    }
+    lines.push({
+      productId: product.id,
+      quantity: r.quantity,
+      unitPrice: product.standardPrice,
+    });
+  }
+  return lines;
+}
+
+const toPence = (m: Money): number => Math.round(Number(m) * 100);
+const fromPence = (p: number): Money => (p / 100).toFixed(2);
 
 export type Totals = {
   subtotal: Money;
@@ -64,20 +102,22 @@ export function computeTotals(
   products: Product[],
   delivery: Money,
 ): Totals {
+  // Work in integer pence so floats never drift and strings never concatenate.
   let subtotal = 0;
   let vat = 0;
   for (const line of lines) {
     const product = products.find((p) => p.id === line.productId);
     if (!product) throw new Error(`Unknown product ${line.productId}`);
-    const lineTotal = Number(line.unitPrice) * line.quantity;
+    const lineTotal = toPence(line.unitPrice) * line.quantity;
     subtotal += lineTotal;
-    vat += (lineTotal * product.vatRate) / 100;
+    // VAT already included in a VAT-inclusive price: gross * rate / (100 + rate)
+    vat += Math.round((lineTotal * product.vatRate) / (100 + product.vatRate));
   }
-  const total = subtotal + delivery;
+  const deliveryPence = toPence(delivery);
   return {
-    subtotal: subtotal.toFixed(2),
-    vat: vat.toFixed(2),
-    delivery,
-    total: String(total),
+    subtotal: fromPence(subtotal),
+    vat: fromPence(vat),
+    delivery: fromPence(deliveryPence),
+    total: fromPence(subtotal + deliveryPence),
   };
 }

@@ -5,9 +5,9 @@ import {
   computeTotals,
   isPriceLockActive,
   lastSinglePenDispatch,
-  unitPriceFor,
+  priceLines,
 } from "./lib/pricing";
-import type { Order, OrderLine } from "./types";
+import type { Order } from "./types";
 
 type Env = { Variables: { userId: string } };
 
@@ -44,8 +44,8 @@ const createOrderSchema = z.object({
   lines: z
     .array(
       z.object({
-        productId: z.number(),
-        quantity: z.number(),
+        productId: z.number().int(),
+        quantity: z.number().int().positive(),
       }),
     )
     .min(1),
@@ -62,16 +62,12 @@ app.post("/orders", async (c) => {
     new Date(),
   );
 
-  const lines: OrderLine[] = [];
   for (const l of parsed.data.lines) {
-    const product = db.products.find((p) => p.id === l.productId);
-    if (!product) return c.json({ error: `Unknown product ${l.productId}` }, 400);
-    lines.push({
-      productId: product.id,
-      quantity: l.quantity,
-      unitPrice: unitPriceFor(product, lockActive),
-    });
+    if (!db.products.some((p) => p.id === l.productId)) {
+      return c.json({ error: `Unknown product ${l.productId}` }, 400);
+    }
   }
+  const lines = priceLines(parsed.data.lines, db.products, lockActive);
 
   const totals = computeTotals(lines, db.products, DELIVERY_FEE);
   const order: Order = {
@@ -91,7 +87,9 @@ app.post("/orders", async (c) => {
 // View one order
 app.get("/orders/:id", (c) => {
   const id = Number(c.req.param("id"));
-  const order = db.orders.find((o) => o.id === id);
+  const userId = c.get("userId");
+  // 404 (not 403) for other people's orders, so we don't reveal they exist
+  const order = db.orders.find((o) => o.id === id && o.userId === userId);
   if (!order) return c.json({ error: "Not found" }, 404);
   return c.json({ data: order });
 });
@@ -115,12 +113,19 @@ app.post("/webhooks/payment", async (c) => {
   const order = db.orders.find((o) => o.id === parsed.data.orderId);
   if (!order) return c.json({ error: "Not found" }, 404);
 
+  // Webhooks can be retried: only a pending order can be paid, so a duplicate
+  // (or late) event is acknowledged without changing anything.
+  if (order.status !== "pending") return c.json({ ok: true });
+
   if (parsed.data.status === "paid") {
+    const paidBefore = db.orders.some(
+      (o) => o.userId === order.userId && o.id !== order.id && o.paymentId !== null,
+    );
     order.status = "paid";
     order.paymentId = parsed.data.paymentId;
 
     const customer = db.users.find((u) => u.id === order.userId);
-    if (customer?.referredBy) {
+    if (customer?.referredBy && !paidBefore) {
       const referrer = db.users.find((u) => u.id === customer.referredBy);
       if (referrer) {
         referrer.credit = (Number(referrer.credit) + REFERRAL_REWARD).toFixed(2);
